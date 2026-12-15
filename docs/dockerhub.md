@@ -24,6 +24,9 @@ curl -fsSLO https://raw.githubusercontent.com/PHProxy/phproxy/master/docker-comp
 docker compose up -d
 ```
 
+No access credentials are required. Optional settings can be stored in an
+ignored local `.env` file for subsequent pull, update and restart commands.
+
 To use port **80** with Compose, run `PHPROXY_PORT=80 docker compose up -d`.
 The default is **8080**. Save `PHPROXY_PORT=80` in a local `.env` file to keep
 that choice for subsequent Compose commands.
@@ -37,11 +40,14 @@ for a fixed application version; `latest` follows the current stable release.
 | --- | --- |
 | `PHPROXY_PORT` | Compose host port; defaults to `8080`. |
 | `PHPROXY_PUBLIC_URL` | Full external script URL, such as `https://proxy.example/index.php`. |
-| `PHPROXY_DIAGNOSTICS=1` | Enable optional port/certificate diagnostics; disabled by default. |
+| `PHPROXY_ALLOWED_HOSTS` | Optional comma-separated exact Host authorities. |
+| `PHPROXY_DIAGNOSTICS=1` | Enable DNS, IP, port and certificate diagnostics; disabled by default. |
 
-Keep the default localhost port binding. To share access, place an authenticated
-HTTPS reverse proxy in front and set `PHPROXY_PUBLIC_URL` to its public URL.
-**PHProxy does not provide authentication.**
+PHProxy does not provide built-in access control. Keep the default localhost
+binding. Before sharing access, place an HTTPS reverse proxy with authentication
+or another access-control layer in front and set `PHPROXY_PUBLIC_URL` to its full
+public script URL. Enable diagnostics only behind that access-controlled HTTPS
+deployment.
 
 Only public HTTP/HTTPS destinations are accepted. Upstream content is sandboxed
 with scripts blocked by default, preserving stylesheet and font access.

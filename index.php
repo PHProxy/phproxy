@@ -1,13 +1,13 @@
 <?php
 
 /**
- * PHProxy v1.4.0
+ * PHProxy v1.5.0
  *
  * Single-file web HTTP/HTTPS proxy in PHP. Drop into any PHP 8.1+ web root
  * and open it — no dependencies, no build step, no `vendor/`, no `files/`
  * directory. Works under any filename (rename to proxy.php if you like).
  *
- * @version    v1.4.0
+ * @version    v1.5.0
  * @author     Miglen Evlogiev (revive), PhoenixPeca, Biojet1, Quix0r, dacendo
  * @copyright  2002-2007 A.A. (whitefyre); 2015-2019 contributors; 2025-2026 revive
  * @license    GNU GPL v3
@@ -21,12 +21,22 @@ error_reporting(E_ALL);
 ini_set('display_errors', '0');
 ini_set('log_errors', '1');
 
+// Reject untrusted virtual hosts before they can define PHProxy's origin.
+// Function declarations are compiled before this dispatcher runs.
+try {
+    if (!phproxy_request_host_allowed($_SERVER)) {
+        phproxy_access_error(421, 'This Host is not configured for PHProxy. Set PHPROXY_PUBLIC_URL or PHPROXY_ALLOWED_HOSTS.');
+    }
+} catch (RuntimeException $e) {
+    phproxy_access_error(500, 'PHProxy origin configuration is invalid.');
+}
+
 // --- ASSET DISPATCHER --------------------------------------------------
 // Serves the proxy's own CSS via ?asset=<name>. Keeps the script
 // self-contained — no files/ directory needed.
 if (isset($_GET['asset'])) {
     header('Cache-Control: public, max-age=3600');
-    switch ((string) $_GET['asset']) {
+    switch (is_string($_GET['asset']) ? $_GET['asset'] : '') {
         case 'index.css':   header('Content-Type: text/css; charset=utf-8');         echo phproxy_index_css(); exit;
         case 'panel.css':   header('Content-Type: text/css; charset=utf-8');         echo phproxy_panel_css(); exit;
         case 'netcheck.js': header('Content-Type: application/javascript; charset=utf-8'); echo phproxy_netcheck_js(); exit;
@@ -62,19 +72,42 @@ $phproxy_api_validate_host = function (string $host): bool {
     }
 };
 
-// Socket diagnostics are operator-only features; public images start with them disabled.
-if (in_array($_GET['api'] ?? '', ['portcheck', 'cert'], true) && getenv('PHPROXY_DIAGNOSTICS') !== '1') {
-    http_response_code(403);
+$phproxy_api_bad_request = static function (string $message): never {
+    http_response_code(400);
     header('Content-Type: application/json; charset=utf-8');
-    echo json_encode(['ok' => false, 'error' => 'Socket diagnostics are disabled by the operator']);
+    header('Cache-Control: no-store');
+    header('X-Content-Type-Options: nosniff');
+    echo json_encode(['ok' => false, 'error' => $message]);
     exit;
+};
+
+// Diagnostics expose resolver, network and runtime information. Keep the
+// complete surface behind an explicit operator-controlled feature switch.
+if (isset($_GET['api']) && !is_string($_GET['api'])) {
+    $phproxy_api_bad_request('The api parameter must be a string.');
+}
+$_phproxy_api_name = is_string($_GET['api'] ?? null) ? $_GET['api'] : '';
+if (in_array($_phproxy_api_name, ['dns', 'ipinfo', 'portcheck', 'cert'], true)) {
+    header('Cache-Control: no-store');
+    header('X-Content-Type-Options: nosniff');
+    if (getenv('PHPROXY_DIAGNOSTICS') !== '1') {
+        http_response_code(403);
+        header('Content-Type: application/json; charset=utf-8');
+        echo json_encode(['ok' => false, 'error' => 'Diagnostics are disabled by the operator']);
+        exit;
+    }
 }
 
 // --- DNS LOOKUP API (?api=dns&host=example.com&type=A) -----------------
 if (isset($_GET['api']) && $_GET['api'] === 'dns') {
     header('Content-Type: application/json; charset=utf-8');
-    $host = (string) ($_GET['host'] ?? '');
-    $type = strtoupper((string) ($_GET['type'] ?? 'A'));
+    $host_value = $_GET['host'] ?? '';
+    $type_value = $_GET['type'] ?? 'A';
+    if (!is_string($host_value) || !is_string($type_value)) {
+        $phproxy_api_bad_request('DNS parameters must be strings.');
+    }
+    $host = $host_value;
+    $type = strtoupper($type_value);
     if (!phproxy_valid_dns_name($host)) {
         http_response_code(400);
         echo json_encode(['ok' => false, 'error' => 'Invalid or blacklisted host']);
@@ -109,9 +142,18 @@ if (isset($_GET['api']) && $_GET['api'] === 'dns') {
 // (clamped 0.1–5.0). Response always carries a `results` array.
 if (isset($_GET['api']) && $_GET['api'] === 'portcheck') {
     header('Content-Type: application/json; charset=utf-8');
-    $host      = (string) ($_GET['host'] ?? '');
-    $port_spec = (string) ($_GET['port'] ?? '');
-    $timeout   = (float)  ($_GET['timeout'] ?? 1.0);
+    $host_value = $_GET['host'] ?? '';
+    $port_value = $_GET['port'] ?? '';
+    $timeout_value = $_GET['timeout'] ?? '1.0';
+    $stream_value = $_GET['stream'] ?? '0';
+    if (!is_string($host_value) || !is_string($port_value)
+        || !is_string($timeout_value) || !is_numeric($timeout_value)
+        || !is_string($stream_value) || !in_array($stream_value, ['', '0', '1'], true)) {
+        $phproxy_api_bad_request('Port-check parameters are malformed.');
+    }
+    $host = $host_value;
+    $port_spec = $port_value;
+    $timeout = (float) $timeout_value;
     if ($timeout < 0.1) $timeout = 0.1;
     if ($timeout > 5.0) $timeout = 5.0;
     if (!$phproxy_api_validate_host($host)) {
@@ -145,7 +187,7 @@ if (isset($_GET['api']) && $_GET['api'] === 'portcheck') {
     // so the UI can show partial progress as each port comes back. Triggered
     // by ?stream=1. Default remains the batched JSON envelope so existing
     // CLI consumers don't break.
-    $stream = !empty($_GET['stream']);
+    $stream = $stream_value === '1';
     if ($stream) {
         while (ob_get_level() > 0) @ob_end_clean();
         @ob_implicit_flush(true);
@@ -274,8 +316,14 @@ function phproxy_parse_port_spec(string $spec): array|false
 // --- SSL CERT INSPECTOR API (?api=cert&host=example.com&port=443) ------
 if (isset($_GET['api']) && $_GET['api'] === 'cert') {
     header('Content-Type: application/json; charset=utf-8');
-    $host = (string) ($_GET['host'] ?? '');
-    $port = (int)    ($_GET['port'] ?? 443);
+    $host_value = $_GET['host'] ?? '';
+    $port_value = $_GET['port'] ?? '443';
+    if (!is_string($host_value) || !is_string($port_value)
+        || !preg_match('/^[0-9]{1,5}$/D', $port_value)) {
+        $phproxy_api_bad_request('Certificate parameters are malformed.');
+    }
+    $host = $host_value;
+    $port = (int) $port_value;
     if (!$phproxy_api_validate_host($host)) {
         http_response_code(400);
         echo json_encode(['ok' => false, 'error' => 'Invalid or blacklisted host']);
@@ -474,7 +522,11 @@ if (isset($_GET['api']) && $_GET['api'] === 'ipinfo') {
     $started = microtime(true);
 
     // If the caller passed ?ip=…, that's the single IP we describe.
-    $custom_ip = trim((string) ($_GET['ip'] ?? ''));
+    $custom_ip_value = $_GET['ip'] ?? '';
+    if (!is_string($custom_ip_value)) {
+        $phproxy_api_bad_request('The ip parameter must be a string.');
+    }
+    $custom_ip = trim($custom_ip_value);
     if ($custom_ip !== '' && !filter_var($custom_ip, FILTER_VALIDATE_IP)) {
         http_response_code(400);
         echo json_encode(['ok' => false, 'error' => 'Invalid IP address', 'received' => $custom_ip]);
@@ -776,7 +828,7 @@ $_proxify           =
                         'application/xhtml+xml' => 1,
                         'text/css'              => 1,
                     ];
-$_version           = 'v1.4.0';
+$_version           = 'v1.5.0';
 $_script_url        = phproxy_public_script_url($_SERVER);
 $_http_host         = (string) parse_url($_script_url, PHP_URL_HOST);
 $_script_base       = substr($_script_url, 0, strrpos($_script_url, '/')+1);
@@ -1017,6 +1069,100 @@ function phproxy_panel_buckets(): array
     return ['cookies' => $visible, 'headers' => $headers, 'header_origins' => $origins];
 }
 
+/** Parse and canonicalize an HTTP Host-style authority. */
+function phproxy_parse_authority(string $authority): ?array
+{
+    if ($authority === '' || strlen($authority) > 512 || preg_match('~[\x00-\x20\x7f\\\\/]~', $authority)) return null;
+    $parts = @parse_url('http://' . $authority);
+    if (!is_array($parts) || empty($parts['host']) || isset($parts['user']) || isset($parts['pass'])
+        || (isset($parts['path']) && $parts['path'] !== '') || isset($parts['query']) || isset($parts['fragment'])) return null;
+    $host = strtolower(rtrim((string) $parts['host'], '.'));
+    if (str_starts_with($host, '[') && str_ends_with($host, ']')) $host = substr($host, 1, -1);
+    if ($host === '' || (!filter_var($host, FILTER_VALIDATE_IP)
+        && $host !== 'localhost' && !filter_var($host, FILTER_VALIDATE_DOMAIN, FILTER_FLAG_HOSTNAME))) return null;
+    $port = isset($parts['port']) ? (int) $parts['port'] : null;
+    if ($port !== null && ($port < 1 || $port > 65535)) return null;
+    return ['host' => $host, 'port' => $port];
+}
+
+/** Prevent an attacker-controlled Host from becoming PHProxy's trusted origin. */
+function phproxy_request_host_allowed(array $server, ?string $publicUrl = null, ?string $allowedHosts = null): bool
+{
+    $publicUrl ??= (string) (getenv('PHPROXY_PUBLIC_URL') ?: '');
+    $allowedHosts ??= (string) (getenv('PHPROXY_ALLOWED_HOSTS') ?: '');
+    $request = phproxy_parse_authority((string) ($server['HTTP_HOST'] ?? $server['SERVER_NAME'] ?? ''));
+    if ($request === null) return false;
+
+    $allowlist = [];
+    foreach (array_filter(array_map('trim', explode(',', $allowedHosts)), 'strlen') as $allowed) {
+        $candidate = phproxy_parse_authority($allowed);
+        if ($candidate === null) throw new RuntimeException('Invalid PHPROXY_ALLOWED_HOSTS');
+        $allowlist[] = $candidate;
+    }
+
+    $configured = null;
+    $configuredMatch = false;
+    if ($publicUrl !== '') {
+        $parts = @parse_url($publicUrl);
+        if (!is_array($parts) || !in_array(strtolower((string) ($parts['scheme'] ?? '')), ['http', 'https'], true)
+            || empty($parts['host']) || isset($parts['user']) || isset($parts['pass'])
+            || isset($parts['query']) || isset($parts['fragment']) || preg_match('/[\x00-\x20\x7f]/', $publicUrl)) {
+            throw new RuntimeException('Invalid PHPROXY_PUBLIC_URL');
+        }
+        $scheme = strtolower((string) $parts['scheme']);
+        $configuredHost = strtolower(rtrim((string) $parts['host'], '.'));
+        if (str_starts_with($configuredHost, '[') && str_ends_with($configuredHost, ']')) $configuredHost = substr($configuredHost, 1, -1);
+        $configuredAuthority = (str_contains($configuredHost, ':') ? '[' . $configuredHost . ']' : $configuredHost)
+            . (isset($parts['port']) ? ':' . (int) $parts['port'] : '');
+        if (phproxy_parse_authority($configuredAuthority) === null) throw new RuntimeException('Invalid PHPROXY_PUBLIC_URL');
+        $configured = [
+            'host' => $configuredHost,
+            'port' => (int) ($parts['port'] ?? ($scheme === 'https' ? 443 : 80)),
+        ];
+        $requestPort = $request['port'] ?? ($scheme === 'https' ? 443 : 80);
+        $configuredMatch = $request['host'] === $configured['host'] && $requestPort === $configured['port'];
+    }
+
+    // Keep container health checks reachable locally, but only after every
+    // configured trust value has been parsed and validated.
+    if (in_array($request['host'], ['localhost', '127.0.0.1', '::1'], true)
+        && phproxy_loopback_request($server)) return true;
+    if ($configuredMatch) return true;
+
+    foreach ($allowlist as $candidate) {
+        if ($request['host'] === $candidate['host']
+            && ($candidate['port'] === null || $request['port'] === $candidate['port'])) return true;
+    }
+
+    return $configured === null && in_array($request['host'], ['localhost', '127.0.0.1', '::1'], true);
+}
+
+function phproxy_loopback_request(array $server): bool
+{
+    $authority = phproxy_parse_authority((string) ($server['HTTP_HOST'] ?? ''));
+    $loopback = static fn(string $ip): bool => filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)
+        ? phproxy_ip_in_cidr($ip, '127.0.0.0/8')
+        : $ip === '::1';
+    return $authority !== null && in_array($authority['host'], ['localhost', '127.0.0.1', '::1'], true)
+        && is_string($server['REMOTE_ADDR'] ?? null) && $loopback($server['REMOTE_ADDR'])
+        && is_string($server['SERVER_ADDR'] ?? null) && $loopback($server['SERVER_ADDR']);
+}
+
+function phproxy_access_error(int $status, string $message, array $headers = []): void
+{
+    http_response_code($status);
+    header('Content-Type: text/plain; charset=utf-8');
+    header('Cache-Control: no-store');
+    header('X-Content-Type-Options: nosniff');
+    foreach ($headers as $header) header($header);
+    exit($message);
+}
+
+function phproxy_diagnostics_available(): bool
+{
+    return getenv('PHPROXY_DIAGNOSTICS') === '1';
+}
+
 function phproxy_public_script_url(array $server, ?string $configured = null): string
 {
     $configured ??= (string) (getenv('PHPROXY_PUBLIC_URL') ?: '');
@@ -1139,6 +1285,188 @@ function phproxy_cookie_path_matches(string $path, string $cookiePath): bool
         && (str_ends_with($cookiePath, '/') || substr($path, strlen($cookiePath), 1) === '/'));
 }
 
+/** Schemeful, exact-host site identifier. Deliberately avoids an incomplete PSL. */
+function phproxy_site_hash(string $url): ?string
+{
+    if (strpos($url, '://') === false) $url = 'http://' . $url;
+    try {
+        $target = phproxy_parse_http_url($url);
+    } catch (Throwable $e) {
+        return null;
+    }
+    return substr(hash('sha256', $target['scheme'] . "\n" . $target['host'], true), 0, 16);
+}
+
+function phproxy_context_key(): string
+{
+    return hash('sha256', phproxy_csrf_token() . "\x03ctx", true);
+}
+
+function phproxy_context_encode(string $bytes): string
+{
+    return rtrim(strtr(base64_encode($bytes), '+/', '-_'), '=');
+}
+
+function phproxy_context_decode(string $token): ?string
+{
+    if ($token === '' || strlen($token) > 96 || !preg_match('/^[A-Za-z0-9_-]+$/D', $token)) return null;
+    $encoded = strtr($token, '-_', '+/');
+    $pad = strlen($encoded) % 4;
+    if ($pad) $encoded .= str_repeat('=', 4 - $pad);
+    $decoded = base64_decode($encoded, true);
+    return is_string($decoded) ? $decoded : null;
+}
+
+/** Sign a fixed-size context: kind + source site + destination site + MAC. */
+function phproxy_context_sign(string $kind, string $sourceHash, string $targetHash): string
+{
+    if (!in_array($kind, ['D', 'S', 'N', 'U', 'O'], true) || strlen($sourceHash) !== 16 || strlen($targetHash) !== 16) return '';
+    $payload = $kind . $sourceHash . $targetHash;
+    return phproxy_context_encode($payload . substr(hash_hmac('sha256', $payload, phproxy_context_key(), true), 0, 16));
+}
+
+function phproxy_context_unknown(string $targetUrl): string
+{
+    $targetHash = phproxy_site_hash($targetUrl);
+    return $targetHash === null ? '' : phproxy_context_sign('U', str_repeat("\0", 16), $targetHash);
+}
+
+/** A cross-site nested document has an opaque, terminal site-for-cookies. */
+function phproxy_context_opaque(string $targetUrl): string
+{
+    $targetHash = phproxy_site_hash($targetUrl);
+    return $targetHash === null ? '' : phproxy_context_sign('O', str_repeat("\0", 16), $targetHash);
+}
+
+function phproxy_context_for_link(string $targetUrl, string $sourceUrl): string
+{
+    $targetHash = phproxy_site_hash($targetUrl);
+    $sourceHash = phproxy_site_hash($sourceUrl);
+    return $targetHash === null || $sourceHash === null
+        ? phproxy_context_unknown($targetUrl)
+        : phproxy_context_sign('S', $sourceHash, $targetHash);
+}
+
+function phproxy_context_for_direct(string $targetUrl): string
+{
+    $targetHash = phproxy_site_hash($targetUrl);
+    return $targetHash === null ? '' : phproxy_context_sign('D', $targetHash, $targetHash);
+}
+
+function phproxy_context_query(string $token): string
+{
+    return $token === '' ? '' : '&_proxctx=' . rawurlencode($token);
+}
+
+function phproxy_context_verify(string $token, string $targetUrl): ?array
+{
+    $blob = phproxy_context_decode($token);
+    if ($blob === null || strlen($blob) !== 49) return null;
+    $payload = substr($blob, 0, 33);
+    $mac = substr($blob, 33, 16);
+    $expected = substr(hash_hmac('sha256', $payload, phproxy_context_key(), true), 0, 16);
+    if (!hash_equals($expected, $mac)) return null;
+    $kind = $payload[0];
+    $sourceHash = substr($payload, 1, 16);
+    $targetHash = substr($payload, 17, 16);
+    $actualTarget = phproxy_site_hash($targetUrl);
+    if (!in_array($kind, ['D', 'S', 'N', 'U', 'O'], true) || $actualTarget === null || !hash_equals($actualTarget, $targetHash)
+        || (in_array($kind, ['U', 'O'], true) && $sourceHash !== str_repeat("\0", 16))) return null;
+    return ['kind' => $kind, 'source_hash' => $sourceHash, 'target_hash' => $targetHash, 'token' => $token];
+}
+
+/** Preserve the original source through HTTP redirects while rebinding the target. */
+function phproxy_context_retarget(array $context, string $targetUrl): string
+{
+    $targetHash = phproxy_site_hash($targetUrl);
+    $kind = $context['kind'] ?? '';
+    $sourceHash = $context['source_hash'] ?? '';
+    if ($targetHash === null || !in_array($kind, ['D', 'S', 'N', 'U', 'O'], true) || !is_string($sourceHash) || strlen($sourceHash) !== 16) {
+        return phproxy_context_unknown($targetUrl);
+    }
+    return phproxy_context_sign($kind, $sourceHash, $targetHash);
+}
+
+/** Derive every rewritten link, form and redirect from one ambient context. */
+function phproxy_rewrite_context_token(string $targetUrl, string $sourceUrl, ?array $inheritedContext = null,
+    bool $nestedDocument = false): string
+{
+    $context = $inheritedContext ?? ($GLOBALS['_phproxy_rewrite_context'] ?? null);
+    $token = is_array($context)
+        ? phproxy_context_retarget($context, $targetUrl)
+        : phproxy_context_for_link($targetUrl, $sourceUrl);
+    if (!$nestedDocument || $token === '') return $token;
+    $verified = phproxy_context_verify($token, $targetUrl);
+    if ($verified === null || in_array($verified['kind'], ['U', 'O'], true)) return $token;
+    return phproxy_context_sign('N', $verified['source_hash'], $verified['target_hash']);
+}
+
+/** Verify the signed upstream initiator and derive cookie request semantics. */
+function phproxy_request_context(string $targetUrl, array $server, mixed $token): array
+{
+    $verified = is_string($token) ? phproxy_context_verify($token, $targetUrl) : null;
+    $mode = strtolower((string) ($server['HTTP_SEC_FETCH_MODE'] ?? ''));
+    $destination = strtolower((string) ($server['HTTP_SEC_FETCH_DEST'] ?? ''));
+    // Fetch Metadata is browser-controlled. Clients that omit it fail closed
+    // for cross-site Lax navigation instead of granting subresources cookies.
+    $topLevel = $mode === 'navigate' && $destination === 'document';
+    $nestedDocument = in_array($destination, ['iframe', 'frame', 'object', 'embed'], true);
+    if ($verified === null && $topLevel && strtolower((string) ($server['HTTP_SEC_FETCH_SITE'] ?? '')) === 'none') {
+        $direct = phproxy_context_for_direct($targetUrl);
+        $verified = $direct !== '' ? phproxy_context_verify($direct, $targetUrl) : null;
+    }
+    if ($verified === null) {
+        $unknown = phproxy_context_unknown($targetUrl);
+        $verified = $unknown !== '' ? phproxy_context_verify($unknown, $targetUrl) : null;
+    }
+    $sameSite = $verified !== null && in_array($verified['kind'], ['D', 'S', 'N'], true)
+        && hash_equals($verified['source_hash'], $verified['target_hash']);
+    return ($verified ?? ['kind' => 'U', 'source_hash' => '', 'target_hash' => '', 'token' => '']) + [
+        'same_site' => $sameSite,
+        'top_level' => $topLevel,
+        'nested_document' => $nestedDocument,
+        'safe_method' => in_array(strtoupper((string) ($server['REQUEST_METHOD'] ?? 'GET')), ['GET', 'HEAD'], true),
+    ];
+}
+
+/** Establish the context inherited by URLs discovered in this response. */
+function phproxy_response_rewrite_context(string $targetUrl, array $requestContext, bool $documentLike = false): ?array
+{
+    if (!empty($requestContext['top_level'])) return null;
+    $signedNested = ($requestContext['kind'] ?? '') === 'N';
+    if (empty($requestContext['same_site'])
+        && ($signedNested || !empty($requestContext['nested_document']) || $documentLike)) {
+        $opaque = phproxy_context_opaque($targetUrl);
+        $verified = $opaque !== '' ? phproxy_context_verify($opaque, $targetUrl) : null;
+        // Keep the terminal state even if the target cannot be re-parsed here;
+        // retargeting this sentinel still produces only opaque/unknown tokens.
+        return $verified ?? ['kind' => 'O', 'source_hash' => str_repeat("\0", 16),
+            'target_hash' => str_repeat("\0", 16), 'token' => '', 'same_site' => false];
+    }
+    // A same-site nested document commits normally; descendants should carry
+    // ordinary source provenance rather than replay the one-shot N marker.
+    if ($signedNested) {
+        $requestContext['kind'] = 'S';
+        $requestContext['token'] = '';
+    }
+    return $requestContext;
+}
+
+function phproxy_default_cookie_context(): array
+{
+    return ['same_site' => true, 'top_level' => true, 'safe_method' => true];
+}
+
+function phproxy_cookie_allowed_in_context(array $cookie, array $context, bool $storing = false): bool
+{
+    $sameSite = strtolower((string) ($cookie['samesite'] ?? ''));
+    if (!in_array($sameSite, ['strict', 'lax', 'none'], true)) $sameSite = 'lax';
+    if ($sameSite === 'none') return !empty($cookie['secure']);
+    if ($storing) return !empty($context['same_site']) || !empty($context['top_level']);
+    if ($sameSite === 'strict') return !empty($context['same_site']);
+    return !empty($context['same_site']) || (!empty($context['top_level']) && !empty($context['safe_method']));
+}
+
 function phproxy_cookie_parse(string $line, string $url, bool $sessionOnly, ?int $now = null): ?array
 {
     $now ??= time();
@@ -1181,31 +1509,35 @@ function phproxy_cookie_parse(string $line, string $url, bool $sessionOnly, ?int
     if ($maxAge !== null) $cookie['expires'] = $maxAge <= 0 ? 1 : $now + min($maxAge, 31536000);
     if ($sessionOnly && $cookie['expires'] > $now) $cookie['expires'] = 0;
     if ($cookie['secure'] && strtolower($target['scheme'] ?? '') !== 'https') return null;
+    if ($cookie['samesite'] === 'None' && !$cookie['secure']) return null;
     if (str_starts_with($cookie['name'], '__Secure-') && !$cookie['secure']) return null;
     if (str_starts_with($cookie['name'], '__Host-') && (!$cookie['secure'] || $cookie['path'] !== '/')) return null;
     return $cookie;
 }
 
-function phproxy_cookie_header(array $jar, string $url, bool $acceptCookies, ?int $now = null): string
+function phproxy_cookie_header(array $jar, string $url, bool $acceptCookies, ?int $now = null, ?array $context = null): string
 {
     if (!$acceptCookies) return '';
     $now ??= time();
+    $context ??= phproxy_default_cookie_context();
     $target = parse_url($url);
     $matching = [];
     foreach ($jar as $cookie) {
         if (($cookie['expires'] !== 0 && $cookie['expires'] <= $now)
             || ($cookie['secure'] && strtolower($target['scheme'] ?? '') !== 'https')
             || !phproxy_cookie_domain_matches($target['host'] ?? '', $cookie['domain'], $cookie['host_only'])
-            || !phproxy_cookie_path_matches($target['path'] ?? '/', $cookie['path'])) continue;
+            || !phproxy_cookie_path_matches($target['path'] ?? '/', $cookie['path'])
+            || !phproxy_cookie_allowed_in_context($cookie, $context)) continue;
         $matching[] = $cookie;
     }
     usort($matching, fn($a, $b) => strlen($b['path']) <=> strlen($a['path']));
     return implode('; ', array_map(fn($c) => $c['name'] . '=' . $c['value'], $matching));
 }
 
-function phproxy_store_cookies(array $lines, string $url, bool $acceptCookies, bool $sessionOnly): void
+function phproxy_store_cookies(array $lines, string $url, bool $acceptCookies, bool $sessionOnly, ?array $context = null): void
 {
     if (!$acceptCookies) return;
+    $context ??= phproxy_default_cookie_context();
     phproxy_state_open();
     $jar = $_SESSION['phproxy_jar'] ?? [];
     foreach ($jar as $id => $cookie) {
@@ -1213,7 +1545,7 @@ function phproxy_store_cookies(array $lines, string $url, bool $acceptCookies, b
     }
     foreach (array_slice($lines, 0, 100) as $line) {
         $cookie = phproxy_cookie_parse($line, $url, $sessionOnly);
-        if ($cookie === null) continue;
+        if ($cookie === null || !phproxy_cookie_allowed_in_context($cookie, $context, true)) continue;
         $id = phproxy_cookie_id($cookie);
         if ($cookie['expires'] !== 0 && $cookie['expires'] <= time()) unset($jar[$id]);
         else $jar[$id] = $cookie;
@@ -1377,7 +1709,8 @@ function strip_tracking_params(string $url): string
     return $rebuilt;
 }
 
-function complete_url(string $url, bool $proxify = true): string
+function complete_url(string $url, bool $proxify = true, ?array $inheritedContext = null,
+    bool $nestedDocument = false): string
 {
     $url = html_entity_decode(trim($url));
 
@@ -1437,7 +1770,15 @@ function complete_url(string $url, bool $proxify = true): string
     // Drop tracking query parameters from links rendered in proxied pages
     $url = strip_tracking_params($url);
 
-    return $proxify ? "{$GLOBALS['_script_url']}?{$GLOBALS['_config']['url_var_name']}=" . encode_url($url) . $fragment : $url;
+    if (!$proxify) return $url;
+    $contextToken = phproxy_rewrite_context_token(
+        $url,
+        (string) ($GLOBALS['_url'] ?? ''),
+        $inheritedContext,
+        $nestedDocument
+    );
+    $contextQuery = $contextToken !== '' ? '&_proxctx=' . rawurlencode($contextToken) : '';
+    return "{$GLOBALS['_script_url']}?{$GLOBALS['_config']['url_var_name']}=" . encode_url($url) . $contextQuery . $fragment;
 }
 
 function proxify_inline_css(string $css): string
@@ -1763,7 +2104,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['phproxy_browse_url'])
         exit('Navigation expired. Open PHProxy home and try again.');
     }
     $_browse_url = is_string($_POST['phproxy_browse_url']) ? trim($_POST['phproxy_browse_url']) : '';
-    header('Location: ' . $_script_url . ($_browse_url !== '' ? '?' . $_config['url_var_name'] . '=' . encode_url($_browse_url) : ''), true, 303);
+    header('Location: ' . $_script_url . ($_browse_url !== ''
+        ? '?' . $_config['url_var_name'] . '=' . encode_url($_browse_url) . phproxy_context_query(phproxy_context_for_direct($_browse_url))
+        : ''), true, 303);
     exit;
 }
 
@@ -1780,6 +2123,18 @@ if (!isset($_POST[$_config['url_var_name']])
     $_GET[$_config['url_var_name']] = encode_url($_path_target);
 }
 
+// Reserved routing fields are scalars. Reject array-shaped query input before
+// it can reach URL decoders, renderers, or signed-context handling.
+foreach ([$_config['url_var_name'], $_config['get_form_name'], '_proxctx', '__iv', 'tab', 'panel', 'nf'] as $_query_name) {
+    if (isset($_GET[$_query_name]) && !is_string($_GET[$_query_name])) {
+        http_response_code(400);
+        header('Content-Type: text/plain; charset=utf-8');
+        header('Cache-Control: no-store');
+        header('X-Content-Type-Options: nosniff');
+        exit('Invalid query parameter.');
+    }
+}
+
 //
 // FIGURE OUT WHAT TO DO (POST URL-form submit, GET form request, regular request, basic auth, cookie manager, show URL-form)
 //
@@ -1788,26 +2143,27 @@ if (isset($_POST[$_config['url_var_name']]) && !isset($_GET[$_config['url_var_na
 {
     $_submitted_url = trim((string) $_POST[$_config['url_var_name']]);
     $_panel_hint = ($_POST['phproxy_panel_context'] ?? '') === '1' && $_submitted_url !== '' ? '&panel=options' : '';
-    header('Location: ' . $_script_url . ($_submitted_url !== '' ? '?' . $_config['url_var_name'] . '=' . encode_url($_submitted_url) : '') . $_panel_hint, true, 303);
+    header('Location: ' . $_script_url . ($_submitted_url !== ''
+        ? '?' . $_config['url_var_name'] . '=' . encode_url($_submitted_url) . phproxy_context_query(phproxy_context_for_direct($_submitted_url))
+        : '') . $_panel_hint, true, 303);
     exit(0);
 }
 
 if (isset($_GET[$_config['get_form_name']]))
 {
-    $_url  = decode_url($_GET[$_config['get_form_name']]);
+    $_url  = is_string($_GET[$_config['get_form_name']]) ? decode_url($_GET[$_config['get_form_name']]) : '';
     $qstr = strpos($_url, '?') !== false ? (strpos($_url, '?') === strlen($_url)-1 ? '' : '&') : '?';
-    $arr  = explode('&', $_SERVER['QUERY_STRING']);
-
-    if (preg_match('#^\Q' . $_config['get_form_name'] . '\E#', $arr[0]))
-    {
-        array_shift($arr);
-    }
+    $reserved = [$_config['get_form_name'], '_proxctx'];
+    $arr = array_values(array_filter(explode('&', (string) ($_SERVER['QUERY_STRING'] ?? '')), static function (string $pair) use ($reserved): bool {
+        $name = rawurldecode(explode('=', $pair, 2)[0]);
+        return !in_array($name, $reserved, true);
+    }));
 
     $_url .= $qstr . implode('&', $arr);
 }
 else if (isset($_GET[$_config['url_var_name']]))
 {
-    $_url = decode_url($_GET[$_config['url_var_name']]);
+    $_url = is_string($_GET[$_config['url_var_name']]) ? decode_url($_GET[$_config['url_var_name']]) : '';
 }
 else
 {
@@ -1941,6 +2297,13 @@ function phproxy_trace_store(string $url, string $method, array $headers, array 
 
 // Browser requests use exactly the same destination policy, HTTP framing,
 // certificate verification, byte limits and deadline as the JSON API.
+$_context_server = $_SERVER;
+$_context_server['REQUEST_METHOD'] = $_request_method;
+$_request_context = phproxy_request_context($_url, $_context_server, $_GET['_proxctx'] ?? null);
+// Subresources retain their initiator. A cross-site nested document instead
+// commits an opaque site-for-cookies, which descendants can never launder back
+// into same-site. Only a committed top-level navigation establishes a new site.
+$GLOBALS['_phproxy_rewrite_context'] = phproxy_response_rewrite_context($_url, $_request_context);
 $_state = phproxy_state_snapshot();
 $_origin = phproxy_request_origin($_url);
 $_out_headers = [
@@ -1966,7 +2329,7 @@ foreach ($_state['phproxy_headers'] ?? [] as $_name => $_entry) {
         $_out_headers[strtolower($_name)] = $_entry['value'];
     }
 }
-$_cookie = phproxy_cookie_header($_state['phproxy_jar'] ?? [], $_url, (bool) $_flags['accept_cookies']);
+$_cookie = phproxy_cookie_header($_state['phproxy_jar'] ?? [], $_url, (bool) $_flags['accept_cookies'], null, $_request_context);
 if ($_cookie !== '') $_out_headers['cookie'] = $_cookie;
 if ($_basic_auth_header === '') {
     foreach ($_state['phproxy_auth'][$_origin] ?? [] as $_realm => $_saved_auth) {
@@ -2027,7 +2390,13 @@ foreach ($_result['header_lines'] as $_entry) {
 }
 $_content_type = strtolower(trim(explode(';', $_result['headers']['content-type'] ?? 'application/octet-stream', 2)[0]));
 $_content_disp = $_result['headers']['content-disposition'] ?? '';
-phproxy_store_cookies($_result['set_cookie_headers'], $_url, (bool) $_flags['accept_cookies'], (bool) $_flags['session_cookies']);
+$GLOBALS['_phproxy_rewrite_context'] = phproxy_response_rewrite_context(
+    $_url,
+    $_request_context,
+    in_array($_content_type, ['text/html', 'application/xml+xhtml', 'application/xhtml+xml'], true)
+);
+phproxy_store_cookies($_result['set_cookie_headers'], $_url, (bool) $_flags['accept_cookies'],
+    (bool) $_flags['session_cookies'], $_request_context);
 phproxy_trace_store($_url, $_request_method, $_out_headers, $_result);
 phproxy_net_log($_url, $_request_method, $_response_code, $_content_type, strlen($_response_body), $_net_start, $_net_ttfb, $_net_end);
 
@@ -2046,10 +2415,13 @@ if ($_basic_auth_header !== '' && $_response_code < 400) {
     $_SESSION['phproxy_auth'] = array_slice($_SESSION['phproxy_auth'], -20, null, true);
     phproxy_state_close();
 }
-foreach (['location', 'uri', 'content-location'] as $_location_header) {
+foreach (['location', 'uri'] as $_location_header) {
     if (isset($_response_headers[$_location_header][0])) {
-        $_response_headers[$_location_header][0] = complete_url($_response_headers[$_location_header][0]);
+        $_response_headers[$_location_header][0] = complete_url($_response_headers[$_location_header][0], true, $_request_context);
     }
+}
+if (isset($_response_headers['content-location'][0])) {
+    $_response_headers['content-location'][0] = complete_url($_response_headers['content-location'][0]);
 }
 unset($_response_headers['www-authenticate'], $_response_keys['www-authenticate']);
 
@@ -2205,6 +2577,20 @@ function phproxy_rewrite_html(string $_response_body, bool $framed = false): str
         for ($j = 0, $count_j = count($m); $j < $count_j; $attrs[strtolower($m[$j][1])] = (isset($m[$j][4]) ? $m[$j][4] : (isset($m[$j][3]) ? $m[$j][3] : (isset($m[$j][2]) ? $m[$j][2] : false))), ++$j);
         $original_href = isset($attrs['href']) ? html_entity_decode(trim((string) $attrs['href']), ENT_QUOTES | ENT_HTML5, 'UTF-8') : '';
 
+        if (in_array($tag, ['button', 'input'], true)
+            && (isset($attrs['formaction']) || isset($attrs['formmethod']))) {
+            // A GET submitter discards the signed query in its formaction. Until
+            // per-button metadata can be transported independently, visibly
+            // disable the control instead of silently sending fields to the
+            // form-level (and potentially mutating) endpoint.
+            $attrs['formaction'] = 'about:blank';
+            unset($attrs['formmethod']);
+            $attrs['disabled'] = false;
+            $attrs['aria-disabled'] = 'true';
+            $attrs['title'] = 'PHProxy disabled this control because per-button form targets or methods are unsupported.';
+            $rebuild = true;
+        }
+
         if (isset($attrs['style']))
         {
             $rebuild = true;
@@ -2344,7 +2730,10 @@ function phproxy_rewrite_html(string $_response_body, bool $framed = false): str
                         }
                         if (!isset($attrs['method']) || strtolower(trim($attrs['method'])) === 'get')
                         {
-                            $extra_html = '<input type="hidden" name="' . $_config['get_form_name'] . '" value="' . encode_url(complete_url($attrs['action'], false)) . '" />';
+                            $form_target = complete_url($attrs['action'], false);
+                            $form_context = phproxy_rewrite_context_token($form_target, $_url);
+                            $extra_html = '<input type="hidden" name="' . $_config['get_form_name'] . '" value="' . encode_url($form_target) . '" />'
+                                . '<input type="hidden" name="_proxctx" value="' . htmlspecialchars($form_context, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . '" />';
                             $attrs['action'] = complete_url($_url);
                             break;
                         }
@@ -2354,10 +2743,16 @@ function phproxy_rewrite_html(string $_response_body, bool $framed = false): str
                         $rebuild = true;
                         if (!isset($attrs['method']) || strtolower(trim($attrs['method'])) === 'get')
                         {
-                            $extra_html = '<input type="hidden" name="' . $_config['get_form_name'] . '" value="' . encode_url(complete_url($_url_parts['path'], false)) . '" />';
+                            $form_target = complete_url($_url_parts['path'], false);
+                            $form_context = phproxy_rewrite_context_token($form_target, $_url);
+                            $extra_html = '<input type="hidden" name="' . $_config['get_form_name'] . '" value="' . encode_url($form_target) . '" />'
+                                . '<input type="hidden" name="_proxctx" value="' . htmlspecialchars($form_context, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . '" />';
                             $attrs['action'] = complete_url($_url);
                             break;
                         }
+                        // POST forms without an action otherwise resubmit the
+                        // stale proxy URL and its previous site context.
+                        $attrs['action'] = complete_url($_url);
                     }
                     break;
                 case 'base':
@@ -2393,7 +2788,12 @@ function phproxy_rewrite_html(string $_response_body, bool $framed = false): str
                         if (preg_match('#^(\s*[0-9]*\s*;\s*url=)(.*)#i', $attrs['content'], $content))
                         {
                             $rebuild = true;
-                            $attrs['content'] =  $content[1] . complete_url(trim($content[2], '"\''));
+                            $attrs['content'] = $content[1] . complete_url(
+                                trim($content[2], '"\''),
+                                true,
+                                null,
+                                is_array($GLOBALS['_phproxy_rewrite_context'] ?? null)
+                            );
                         }
                     }
                     break;
@@ -2448,7 +2848,7 @@ function phproxy_rewrite_html(string $_response_body, bool $framed = false): str
                     if (isset($attrs['data']))
                     {
                         $rebuild = true;
-                        $attrs['data'] = complete_url($attrs['data']);
+                        $attrs['data'] = complete_url($attrs['data'], true, null, true);
                     }
                     if (isset($attrs['classid']) && !preg_match('#^clsid:#i', $attrs['classid']))
                     {
@@ -2477,7 +2877,7 @@ function phproxy_rewrite_html(string $_response_body, bool $framed = false): str
                     if (isset($attrs['src']))
                     {
                         $rebuild = true;
-                        $attrs['src'] = complete_url($attrs['src']) . '&nf=1';
+                        $attrs['src'] = complete_url($attrs['src'], true, null, true) . '&nf=1';
                     }
                     if (isset($attrs['longdesc']))
                     {
@@ -2518,7 +2918,12 @@ function phproxy_rewrite_html(string $_response_body, bool $framed = false): str
                         if (isset($attrs[$attr]))
                         {
                             $rebuild = true;
-                            $attrs[$attr] = complete_url($attrs[$attr]);
+                            $attrs[$attr] = complete_url(
+                                $attrs[$attr],
+                                true,
+                                null,
+                                $tag === 'embed' && $attr === 'src'
+                            );
                         }
                     }
                     break;
@@ -3098,7 +3503,7 @@ $_last_trace      = phproxy_trace_entries();
 $_current_ua      = phproxy_user_agent_setting();
 $_ua_presets      = phproxy_ua_presets();
 
-$_active_tab = isset($_GET['tab']) ? (string) $_GET['tab'] : 'options';
+$_active_tab = is_string($_GET['tab'] ?? null) ? $_GET['tab'] : 'options';
 $_valid_tabs = ['network' => 1, 'response' => 1, 'options' => 1, 'cookies' => 1, 'headers' => 1, 'ip' => 1, 'port' => 1, 'dns' => 1, 'cert' => 1, 'cli' => 1];
 if (!isset($_valid_tabs[$_active_tab])) $_active_tab = 'options';
 ?>
@@ -3137,11 +3542,20 @@ if (!isset($_valid_tabs[$_active_tab])) $_active_tab = 'options';
     </header>
 
 <?php if ($data['category'] != 'auth'): ?>
+<?php
+    $_entry_url_value = '';
+    $_entry_url_query = $_GET[$GLOBALS['_config']['url_var_name']] ?? null;
+    if (is_string($_entry_url_query)) {
+        $_entry_url_value = decode_url($_entry_url_query);
+    } elseif (is_string($_GET['__iv'] ?? null)) {
+        $_entry_url_value = $_GET['__iv'];
+    }
+?>
     <form id="proxy-main-form" method="post" action="<?php echo htmlspecialchars($GLOBALS['_script_url']); ?>">
         <?php echo phproxy_csrf_field(); ?>
         <div class="card">
             <div class="form-row url-row">
-                <input class="url-input" type="text" name="<?php echo htmlspecialchars($GLOBALS['_config']['url_var_name']) ?>" value="<?php echo isset($_GET[$GLOBALS['_config']['url_var_name']]) ? htmlspecialchars(decode_url($_GET[$GLOBALS['_config']['url_var_name']])) : (isset($_GET['__iv']) ? htmlspecialchars($_GET['__iv']) : ''); ?>" placeholder="https://www.example.com/" required autofocus autocomplete="off"/>
+                <input class="url-input" type="text" name="<?php echo htmlspecialchars($GLOBALS['_config']['url_var_name']) ?>" value="<?php echo htmlspecialchars($_entry_url_value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'); ?>" placeholder="https://www.example.com/" required autofocus autocomplete="off"/>
                 <button class="button-submit" type="submit">Go</button>
             </div>
 <?php
@@ -3217,7 +3631,8 @@ phproxy_render_panel_tabs(
     form_id:       'proxy-main-form',
     show_network:  true,
     network_entries: phproxy_network_entries(),
-    show_cert: getenv('PHPROXY_DIAGNOSTICS') === '1'
+    show_netchecks: phproxy_diagnostics_available(),
+    show_cert: phproxy_diagnostics_available()
 );
 ?>
     </div>
@@ -3308,9 +3723,9 @@ function phproxy_render_panel_tabs(
     $_panel_show_network   = $show_network;
     $_panel_network        = $network_entries;
     $_panel_net_current    = $network_current_url;
-    $_panel_show_netchecks = $show_netchecks;
-    $_panel_show_cert      = $show_cert && getenv('PHPROXY_DIAGNOSTICS') === '1';
-    $_panel_diagnostics    = getenv('PHPROXY_DIAGNOSTICS') === '1';
+    $_panel_diagnostics    = phproxy_diagnostics_available();
+    $_panel_show_netchecks = $show_netchecks && $_panel_diagnostics;
+    $_panel_show_cert      = $show_cert && $_panel_diagnostics;
     $_panel_cert_host      = $cert_host;
     $_panel_cert_port      = $cert_port > 0 ? $cert_port : 443;
     $_panel_cert_autorun   = $cert_autorun;
@@ -3785,7 +4200,7 @@ foreach ($_panel_request_pairs as $_rh) {
         // to drive ?api=fetch — fall back to a clear placeholder URL.
         $_cli_url_eff     = $_cli_has_url ? $_panel_cli_url     : 'https://example.com/';
         $_cli_method_eff  = $_panel_cli_method !== '' ? $_panel_cli_method : 'GET';
-        $_cli_headers_eff = $_cli_has_url ? $_panel_cli_headers : [['User-Agent', 'PHProxy/1.4.0']];
+        $_cli_headers_eff = $_cli_has_url ? $_panel_cli_headers : [['User-Agent', 'PHProxy/1.5.0']];
         $_cli_body_eff    = $_panel_cli_body;
         $_cli_api_url_eff = $_cli_endpoints['fetch'];
         $_cli_snippets = [
@@ -3823,7 +4238,7 @@ foreach ($_panel_request_pairs as $_rh) {
         $_cli_first = true;
     ?>
     <section class="tab-panel" data-tab="cli">
-        <p class="tab-help">Use <strong>Via PHProxy</strong> to make the request from this proxy server. The destination URL appears in the JSON payload. <strong>Direct to destination</strong> sends the request from your own computer.</p>
+        <p class="tab-help">Use <strong>Via PHProxy</strong> to make the request from this proxy server. The destination URL appears in the JSON payload. Diagnostics require the operator to set <code>PHPROXY_DIAGNOSTICS=1</code>. <strong>Direct to destination</strong> sends the request from your own computer.</p>
         <p class="tab-help">Proxy endpoint: <code><?php echo htmlspecialchars($_cli_api_url_eff, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'); ?></code><br/>Destination<?php echo $_cli_has_url ? '' : ' (example)'; ?>: <code><?php echo htmlspecialchars($_cli_url_eff, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'); ?></code></p>
         <div class="cli-wrap">
 <?php foreach ($_cli_snippets as $_cli_key => $_cli_meta): ?>
@@ -4071,7 +4486,7 @@ function phproxy_cli_curl_proxy(string $api_url, string $upstream, string $metho
 {
     $split   = phproxy_cli_split_for_api($headers);
     $payload = phproxy_cli_api_payload($upstream, $method, $split['headers'], $cookies, $body);
-    $out  = 'curl -X POST ' . phproxy_snip_shell($api_url) . ' \\' . "\n";
+    $out = 'curl -X POST ' . phproxy_snip_shell($api_url) . ' \\' . "\n";
     $out .= '  -H ' . phproxy_snip_shell('Content-Type: application/json') . ' \\' . "\n";
     $out .= '  -d ' . phproxy_snip_shell($payload) . " \\\n";
     $out .= "  | jq -r .body";
@@ -4169,7 +4584,7 @@ function phproxy_cli_python_direct(string $url, string $method, array $headers, 
 function phproxy_cli_python_proxy(string $api_url, string $upstream, string $method, array $headers, array $cookies, string $body = ''): string
 {
     $split = phproxy_cli_split_for_api($headers);
-    $out  = "import requests\n\n";
+    $out = "import requests\n\n";
     $out .= "payload = {\n";
     $out .= '    "url":    ' . phproxy_snip_py($upstream) . ",\n";
     if ($method !== 'GET') {
@@ -4225,7 +4640,8 @@ function phproxy_cli_js_direct(string $url, string $method, array $headers, stri
 function phproxy_cli_js_proxy(string $api_url, string $upstream, string $method, array $headers, array $cookies, string $body = ''): string
 {
     $split = phproxy_cli_split_for_api($headers);
-    $out  = "const payload = {\n";
+    $out = '';
+    $out .= "const payload = {\n";
     $out .= '    url: ' . phproxy_snip_js($upstream) . ",\n";
     if ($method !== 'GET') $out .= '    method: ' . phproxy_snip_js($method) . ",\n";
     if (!empty($split['headers'])) {
@@ -4324,7 +4740,9 @@ function phproxy_cli_go_proxy(string $api_url, string $upstream, string $method,
     $out .= $body_field;
     $out .= "    }\n";
     $out .= "    j, _ := json.Marshal(payload)\n";
-    $out .= '    resp, err := http.Post(' . phproxy_snip_go($api_url) . ', "application/json", bytes.NewReader(j))' . "\n";
+    $out .= '    req, _ := http.NewRequest("POST", ' . phproxy_snip_go($api_url) . ', bytes.NewReader(j))' . "\n";
+    $out .= "    req.Header.Set(\"Content-Type\", \"application/json\")\n";
+    $out .= "    resp, err := (&http.Client{}).Do(req)\n";
     $out .= "    if err != nil { panic(err) }\n";
     $out .= "    defer resp.Body.Close()\n\n";
     $out .= "    var envelope struct{ Status int `json:\"status\"`; Body string `json:\"body\"` }\n";
@@ -4371,20 +4789,25 @@ function phproxy_cli_checks_php(string $base): string
 {
     $out  = "<?php\n";
     $out .= '$base = ' . phproxy_snip_php($base) . ";\n\n";
+    $out .= "\$get = static function (string \$url): array {\n";
+    $out .= "    \$body = file_get_contents(\$url);\n";
+    $out .= "    if (!is_string(\$body)) throw new RuntimeException('PHProxy request failed.');\n";
+    $out .= "    return json_decode(\$body, true, 512, JSON_THROW_ON_ERROR);\n";
+    $out .= "};\n\n";
     $out .= "// IP info — me, the server, the server's outgoing IP + reverse DNS\n";
-    $out .= "\$ipinfo = json_decode(file_get_contents(\$base . '?api=ipinfo'), true);\n";
+    $out .= "\$ipinfo = \$get(\$base . '?api=ipinfo');\n";
     $out .= "printf(\"client:   %s   %s\\n\",   \$ipinfo['client']['ip'],   \$ipinfo['client']['reverse']   ?? '');\n";
     $out .= "printf(\"outgoing: %s   %s\\n\", \$ipinfo['outgoing']['ip'], \$ipinfo['outgoing']['reverse'] ?? '');\n\n";
     $out .= "// Port check — accepts: 443  |  8000-8010  |  22,80,443,8000-8010  (max 128)\n";
-    $out .= "\$port = json_decode(file_get_contents(\$base . '?api=portcheck&host=example.com&port=8000-8010'), true);\n";
+    $out .= "\$port = \$get(\$base . '?api=portcheck&host=example.com&port=8000-8010');\n";
     $out .= "foreach (\$port['results'] as \$r) {\n";
     $out .= "    printf(\"%5d  %s  %d ms\\n\", \$r['port'], \$r['reachable'] ? 'OPEN  ' : 'CLOSED', \$r['latency_ms']);\n";
     $out .= "}\n\n";
     $out .= "// DNS lookup\n";
-    $out .= "\$dns = json_decode(file_get_contents(\$base . '?api=dns&host=example.com&type=A'), true);\n";
+    $out .= "\$dns = \$get(\$base . '?api=dns&host=example.com&type=A');\n";
     $out .= "print_r(\$dns);\n\n";
     $out .= "// SSL cert inspect\n";
-    $out .= "\$cert = json_decode(file_get_contents(\$base . '?api=cert&host=example.com&port=443'), true);\n";
+    $out .= "\$cert = \$get(\$base . '?api=cert&host=example.com&port=443');\n";
     $out .= "print_r(\$cert);";
     return $out;
 }
@@ -4393,18 +4816,20 @@ function phproxy_cli_checks_python(string $base): string
 {
     $out  = "import requests\n\n";
     $out .= 'base = ' . phproxy_snip_php($base) . "\n\n";
+    $out .= "session = requests.Session()\n";
+    $out .= "\n";
     $out .= "# IP info — me, the server, the server's outgoing IP + reverse DNS\n";
-    $out .= "ip = requests.get(base, params={'api': 'ipinfo'}).json()\n";
+    $out .= "ip = session.get(base, params={'api': 'ipinfo'}).json()\n";
     $out .= "print(f\"client:   {ip['client']['ip']}   {ip['client'].get('reverse','')}\")\n";
     $out .= "print(f\"outgoing: {ip['outgoing']['ip']}   {ip['outgoing'].get('reverse','')}\")\n\n";
     $out .= "# Port check — accepts: 443  |  8000-8010  |  22,80,443,8000-8010  (max 128)\n";
-    $out .= "scan = requests.get(base, params={'api': 'portcheck', 'host': 'example.com', 'port': '8000-8010'}).json()\n";
+    $out .= "scan = session.get(base, params={'api': 'portcheck', 'host': 'example.com', 'port': '8000-8010'}).json()\n";
     $out .= "for r in scan['results']:\n";
     $out .= "    print(f\"{r['port']:>5}  {'OPEN  ' if r['reachable'] else 'CLOSED'}  {r['latency_ms']} ms\")\n\n";
     $out .= "# DNS lookup\n";
-    $out .= "print(requests.get(base, params={'api': 'dns', 'host': 'example.com', 'type': 'A'}).json())\n\n";
+    $out .= "print(session.get(base, params={'api': 'dns', 'host': 'example.com', 'type': 'A'}).json())\n\n";
     $out .= "# SSL cert inspect\n";
-    $out .= "print(requests.get(base, params={'api': 'cert', 'host': 'example.com', 'port': 443}).json())";
+    $out .= "print(session.get(base, params={'api': 'cert', 'host': 'example.com', 'port': 443}).json())";
     return $out;
 }
 
@@ -4412,20 +4837,21 @@ function phproxy_cli_checks_js(string $base): string
 {
     $b = phproxy_snip_php($base);
     return "const base = $b;\n\n"
+         . "const getJson = url => fetch(url).then(r => r.json());\n\n"
          . "// IP info — me, the server, the server's outgoing IP + reverse DNS\n"
-         . "const ip = await fetch(base + '?api=ipinfo').then(r => r.json());\n"
+         . "const ip = await getJson(base + '?api=ipinfo');\n"
          . "console.log(`client:   \${ip.client.ip}   \${ip.client.reverse ?? ''}`);\n"
          . "console.log(`outgoing: \${ip.outgoing.ip}   \${ip.outgoing.reverse ?? ''}`);\n\n"
          . "// Port check — accepts: 443  |  8000-8010  |  22,80,443,8000-8010  (max 128)\n"
-         . "const scan = await fetch(base + '?api=portcheck&host=example.com&port=8000-8010').then(r => r.json());\n"
+         . "const scan = await getJson(base + '?api=portcheck&host=example.com&port=8000-8010');\n"
          . "for (const r of scan.results) {\n"
          . "    console.log(`\${String(r.port).padStart(5)}  \${r.reachable ? 'OPEN  ' : 'CLOSED'}  \${r.latency_ms} ms`);\n"
          . "}\n\n"
          . "// DNS lookup\n"
-         . "const dns = await fetch(base + '?api=dns&host=example.com&type=A').then(r => r.json());\n"
+         . "const dns = await getJson(base + '?api=dns&host=example.com&type=A');\n"
          . "console.log(dns);\n\n"
          . "// SSL cert inspect\n"
-         . "const cert = await fetch(base + '?api=cert&host=example.com&port=443').then(r => r.json());\n"
+         . "const cert = await getJson(base + '?api=cert&host=example.com&port=443');\n"
          . "console.log(cert);";
 }
 
@@ -4440,7 +4866,8 @@ function phproxy_cli_checks_go(string $base): string
     $out .= "    \"net/http\"\n";
     $out .= ")\n\n";
     $out .= "func get(url string) map[string]any {\n";
-    $out .= "    r, _ := http.Get(url)\n";
+    $out .= "    req, _ := http.NewRequest(\"GET\", url, nil)\n";
+    $out .= "    r, _ := (&http.Client{}).Do(req)\n";
     $out .= "    defer r.Body.Close()\n";
     $out .= "    b, _ := io.ReadAll(r.Body)\n";
     $out .= "    var m map[string]any\n";
@@ -4513,7 +4940,7 @@ function phproxy_api_fetch(array $req): array
             $request_headers['host'] = $target['authority'];
             $request_headers['connection'] = 'close';
             $request_headers['accept'] ??= '*/*';
-            $request_headers['user-agent'] ??= 'PHProxy/1.4.0';
+            $request_headers['user-agent'] ??= 'PHProxy/1.5.0';
             $request_headers['accept-encoding'] ??= 'gzip, deflate';
             if ($body !== '' || in_array($method, ['POST', 'PUT', 'PATCH'], true)) {
                 $request_headers['content-length'] = (string) strlen($body);
@@ -7332,7 +7759,7 @@ function phproxy_browsing_return(string $return_to, string $return_url, string $
     $url = $target['scheme'] . '://' . $target['authority'] . $target['path'];
     $allowed_tabs = ['options', 'cookies', 'headers', 'response', 'network', 'cli', 'ip', 'dns', 'port', 'cert'];
     if (!in_array($tab, $allowed_tabs, true)) $tab = 'options';
-    if (in_array($tab, ['port', 'cert'], true) && getenv('PHPROXY_DIAGNOSTICS') !== '1') $tab = 'options';
+    if (in_array($tab, ['ip', 'dns', 'port', 'cert'], true) && !phproxy_diagnostics_available()) $tab = 'options';
     // Actions execute before the normal flag decoder. Reuse the saved encoding
     // mode, while key rotation/expiry deliberately produces a fresh URL token.
     $saved_flags = $_flags;
@@ -7346,7 +7773,7 @@ function phproxy_browsing_return(string $return_to, string $return_url, string $
         }
     }
     try {
-        return $prefix . encode_url($url) . '&panel=' . $tab;
+        return $prefix . encode_url($url) . phproxy_context_query(phproxy_context_for_direct($url)) . '&panel=' . $tab;
     } finally {
         $_flags = $saved_flags;
     }
@@ -7371,7 +7798,7 @@ function phproxy_browsing_panel(string $current_proxy_url, string $current_url):
     }
     $active = is_string($_GET['panel'] ?? null) ? $_GET['panel'] : 'options';
     if (!in_array($active, ['options', 'cookies', 'headers', 'response', 'network', 'cli', 'ip', 'dns', 'port', 'cert'], true)
-        || (in_array($active, ['port', 'cert'], true) && getenv('PHPROXY_DIAGNOSTICS') !== '1')
+        || (in_array($active, ['ip', 'dns', 'port', 'cert'], true) && !phproxy_diagnostics_available())
         || ($active === 'response' && !$trace)) $active = 'options';
     $escape = static fn(string $value): string => htmlspecialchars($value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
     $script = phproxy_public_script_url($_SERVER);
@@ -7399,8 +7826,8 @@ function phproxy_browsing_panel(string $current_proxy_url, string $current_url):
             show_network: true,
             network_entries: phproxy_network_entries(),
             network_current_url: $current_url,
-            show_netchecks: true,
-            show_cert: getenv('PHPROXY_DIAGNOSTICS') === '1',
+            show_netchecks: phproxy_diagnostics_available(),
+            show_cert: phproxy_diagnostics_available(),
             cert_host: (string) parse_url($current_url, PHP_URL_HOST),
             cert_port: (int) (parse_url($current_url, PHP_URL_PORT) ?: 443),
             return_url: $current_url

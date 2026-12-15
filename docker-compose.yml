@@ -5,6 +5,7 @@ services:
       - "127.0.0.1:${PHPROXY_PORT:-8080}:80"
     environment:
       PHPROXY_PUBLIC_URL: ${PHPROXY_PUBLIC_URL:-}
+      PHPROXY_ALLOWED_HOSTS: ${PHPROXY_ALLOWED_HOSTS:-}
       PHPROXY_DIAGNOSTICS: ${PHPROXY_DIAGNOSTICS:-0}
     read_only: true
     tmpfs:

@@ -17,9 +17,18 @@ foreach (['curl', 'php', 'python', 'js', 'go'] as $language) {
     check(str_contains($proxied_command, $deployed['fetch']), $language . ' sends the API request to the proxy');
     check(str_contains($proxied_command, $destination), $language . ' retains the destination in its payload');
     check(str_contains($proxied_command, 'application/json') || ($language === 'python' && str_contains($proxied_command, 'json=payload')), $language . ' uses required JSON encoding');
+    check(!preg_match('/--user|SetBasicAuth|CURLOPT_USERPWD|Authorization:\s*Basic/i', $proxied_command), $language . ' proxy command requires no deployment credentials');
     $direct_command = $direct($destination, 'GET', []);
     check(str_contains($direct_command, $destination), $language . ' direct command targets destination');
     check(!str_contains($direct_command, $deployed['base']), $language . ' direct command has no proxy routing');
-    check(str_contains($checks($deployed['base']), $deployed['base']), $language . ' diagnostic commands use the proxy server');
+    $diagnostic_command = $checks($deployed['base']);
+    check(str_contains($diagnostic_command, $deployed['base']), $language . ' diagnostic commands use the proxy server');
+    check(!preg_match('/--user|SetBasicAuth|CURLOPT_USERPWD|Authorization:\s*Basic/i', $diagnostic_command), $language . ' diagnostic command requires no deployment credentials');
 }
+
+putenv('PHPROXY_DIAGNOSTICS');
+check(!phproxy_diagnostics_available(), 'diagnostics remain disabled by default');
+putenv('PHPROXY_DIAGNOSTICS=1');
+check(phproxy_diagnostics_available(), 'diagnostics feature switch does not depend on deployment credentials');
+putenv('PHPROXY_DIAGNOSTICS');
 echo "CLI tests passed\n";

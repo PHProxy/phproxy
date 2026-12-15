@@ -1,11 +1,19 @@
-FROM php:8.5.11-apache@sha256:974e3a920309308e1690ed607e6cc3061d6906f90cc8d30fe519daa48bccf101
+FROM php:8.6.0-apache@sha256:17e914da4f48db2a395f3a9e69206cd311b2d8dfdebc802477a31a69a246ecff
 
 LABEL org.opencontainers.image.title="PHProxy" \
       org.opencontainers.image.description="A self-contained PHP web proxy" \
       org.opencontainers.image.source="https://github.com/PHProxy/phproxy" \
       org.opencontainers.image.licenses="GPL-3.0-only"
 
-RUN cp "$PHP_INI_DIR/php.ini-production" "$PHP_INI_DIR/php.ini" \
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libonig-dev \
+    && docker-php-ext-install -j"$(nproc)" mbstring \
+    && apt-mark manual libonig5 \
+    && DEBIAN_FRONTEND=noninteractive apt-get purge -y --auto-remove \
+        libonig-dev libc6-dev libc-dev-bin linux-libc-dev $PHPIZE_DEPS \
+    && rm -rf /var/lib/apt/lists/* \
+    && cp "$PHP_INI_DIR/php.ini-production" "$PHP_INI_DIR/php.ini" \
     && printf '%s\n' \
         'expose_php=Off' \
         'display_errors=Off' \
@@ -30,6 +38,6 @@ COPY --chown=0:0 --chmod=0444 index.php /var/www/html/index.php
 COPY --chown=0:0 --chmod=0444 LICENSE.md /usr/share/licenses/phproxy/LICENSE.md
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD curl --fail --silent --max-time 3 --output /dev/null 'http://127.0.0.1/?asset=index.css' || exit 1
+    CMD curl --fail --silent --max-time 3 --output /dev/null 'http://127.0.0.1/' || exit 1
 
 EXPOSE 80

@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Release version (for example 1.4.0)
+        description: Release version (for example 1.5.0)
         type: string
         required: true
       latest:
@@ -49,7 +49,7 @@ jobs:
             latest="$INPUT_LATEST"
           fi
           if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-            echo 'A stable release version such as 1.4.0 is required.' >&2
+            echo 'A stable release version such as 1.5.0 is required.' >&2
             exit 1
           fi
           printf 'version=%s\nlatest=%s\n' "$version" "$latest" >> "$GITHUB_OUTPUT"

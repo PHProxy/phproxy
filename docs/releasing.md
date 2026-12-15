@@ -1,11 +1,8 @@
 # Releasing PHProxy
 
-The release image is `miglen/phproxy`. The Dockerfile pins PHP 8.5.11 and its
+The release image is `miglen/phproxy`. The Dockerfile pins PHP 8.6.0 and its
 multi-platform base digest. Update both together when refreshing the base;
 `--pull` alone cannot upgrade a pinned digest.
-
-Read the [2026-10-11 security review](security-review.md) before publishing: the
-tested images still have base-package CVE findings despite passing application checks.
 
 ## Before publishing
 
@@ -15,9 +12,10 @@ tested images still have base-package CVE findings despite passing application c
    success is not a vulnerability scan.
 4. Confirm the intended release version and Docker Hub destination.
 
-The `checks` workflow runs syntax checks and regression tests on PHP 8.1/8.5.
+The `checks` workflow runs syntax checks and regression tests on PHP 8.1/8.5/8.6.
 It separately builds and starts Apache on Linux AMD64 and ARM64 with networking
-disabled, verifies the homepage/assets and checks the baked application's ownership.
+disabled, verifies the homepage and assets, and checks the baked application's
+ownership.
 
 ## Publish through GitHub Actions
 
@@ -30,14 +28,14 @@ Protect the `dockerhub` environment with required reviewers if release approval
 is required for this repository. Actions are pinned to commit SHAs; review their
 updates alongside the base image.
 
-After approval, either push a stable version tag such as `v1.4.0`, or run
+After approval, either push a stable version tag such as `v1.5.0`, or run
 **publish Docker Hub image** manually for the intended Git ref and version.
 Manual runs update `latest` only when that checkbox is selected; stable version
 tag pushes also update `latest`.
 
 The workflow reruns all checks, then publishes:
 
-- `miglen/phproxy:1.4.0` (the selected version)
+- `miglen/phproxy:1.5.0` (the selected version)
 - `miglen/phproxy:sha-<full-commit-sha>`
 - `miglen/phproxy:latest` when selected as described above
 

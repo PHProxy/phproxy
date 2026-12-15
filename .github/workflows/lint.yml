@@ -15,10 +15,21 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        php: ["8.1", "8.5"]
+        php: ["8.1", "8.5", "8.6"]
     container: php:${{ matrix.php }}-cli
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Install required PHP extensions
+        run: |
+          set -e
+          if ! php -r 'exit(extension_loaded("mbstring") ? 0 : 1);'; then
+            apt-get update
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libonig-dev
+            docker-php-ext-install -j"$(nproc)" mbstring
+            apt-mark manual libonig5
+            DEBIAN_FRONTEND=noninteractive apt-get purge -y --auto-remove libonig-dev
+            rm -rf /var/lib/apt/lists/*
+          fi
       - name: Syntax check every PHP file
         run: |
           set -e
@@ -40,6 +51,10 @@ jobs:
         platform: [linux/amd64, linux/arm64]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Validate Compose configurations
+        run: |
+          docker compose --env-file /dev/null config --quiet
+          docker compose --env-file /dev/null -f docker-compose.yml -f compose.dev.yml config --quiet
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
       - name: Build image for smoke testing
@@ -55,12 +70,18 @@ jobs:
           IMAGE_PLATFORM: ${{ matrix.platform }}
         run: |
           set -eu
-          trap 'docker logs phproxy-smoke; docker rm -f phproxy-smoke' EXIT
+          cleanup() {
+            docker logs phproxy-smoke 2>/dev/null || true
+            docker rm -f phproxy-smoke >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
           docker run -d --name phproxy-smoke --platform "$IMAGE_PLATFORM" \
             --network none --read-only --security-opt no-new-privileges \
             --tmpfs /tmp:rw,noexec,nosuid,size=64m,mode=1777 \
             --tmpfs /var/run/apache2:rw,noexec,nosuid,size=1m \
-            --tmpfs /var/lock/apache2:rw,noexec,nosuid,size=1m phproxy:smoke
+            --tmpfs /var/lock/apache2:rw,noexec,nosuid,size=1m \
+            --health-interval=1s --health-start-period=1s --health-retries=2 \
+            phproxy:smoke
           docker exec phproxy-smoke php -l /var/www/html/index.php
           docker exec phproxy-smoke php -r '
             foreach (["openssl", "mbstring", "zlib", "session"] as $extension) {
@@ -78,12 +99,25 @@ jobs:
             sleep 1
           done
           test "$ready" = 1
+          health=starting
+          for _ in $(seq 1 20); do
+            health="$(docker inspect --format '{{.State.Health.Status}}' phproxy-smoke)"
+            [ "$health" = healthy ] && break
+            sleep 1
+          done
+          test "$health" = healthy
           grep -q PHProxy /tmp/phproxy-home.html
           grep -q '</html>' /tmp/phproxy-home.html
           for asset in index.css panel.css netcheck.js; do
             docker exec phproxy-smoke curl --fail --silent --max-time 3 \
               --output /dev/null "http://127.0.0.1/?asset=$asset"
           done
+          test "$(docker exec phproxy-smoke curl --silent --max-time 3 \
+            --output /dev/null --write-out '%{http_code}' \
+            'http://127.0.0.1/?api=dns&host=%5B%5D')" = 403
+          test "$(docker exec phproxy-smoke curl --silent --max-time 3 \
+            --header 'Host: untrusted.example' --output /dev/null \
+            --write-out '%{http_code}' http://127.0.0.1/)" = 421
           if docker logs phproxy-smoke 2>&1 | grep -E 'PHP (Fatal error|Parse error|Warning|Deprecated)'; then
             exit 1
           fi
